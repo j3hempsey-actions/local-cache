@@ -163,7 +163,7 @@ export async function restoreCache(
             : [primaryKey]
     ).map(key => filenamify(key));
     const patterns = filenameMatchers.map(matcher => `${matcher}*`);
-    const cacheFiles: fg.Entry[] = await fg(patterns, {
+    let cacheFiles: fg.Entry[] = await fg(patterns, {
         cwd: cacheDir,
         objectMode: true,
         onlyFiles: true,
@@ -173,46 +173,77 @@ export async function restoreCache(
 
     // console.log(JSON.stringify({ patterns, cacheFiles }, null, 2));
 
-    const result = locateCacheFile(filenameMatchers, cacheFiles);
-
-    if (!result) {
-        return undefined;
-    }
-
-    const { key, cacheFile } = result;
-
-    // Restore files from archive
-    const cachePath = join(cacheDir, cacheFile.path);
+    const skipFailure = core.getInput("skip-failure") || false;
     const baseDir = process.cwd(); // Extract to project root
-    const cmd = `tar -I zstdmt -xf "${cachePath}" -C "${baseDir}"`;
 
-    core.info(
-        [
-            `Restoring cache: ${cacheFile.name}`,
-            `Created: ${cacheFile.stats?.mtime}`,
-            `Size: ${prettyBytes(cacheFile.stats?.size || 0)}`
-        ].join("\n")
-    );
+    // Retry loop: attempt to restore from available caches, removing corrupt ones
+    while (cacheFiles.length > 0) {
+        const result = locateCacheFile(filenameMatchers, cacheFiles);
 
-    core.info(`Extracting cache to project root...`);
-
-    const createCacheDirPromise = execAsync(cmd);
-
-    try {
-        await streamOutputUntilResolved(createCacheDirPromise);
-
-        core.info(`Cache restored successfully`);
-    } catch (err) {
-        const skipFailure = core.getInput("skip-failure") || false;
-        core.warning(`Error running tar: ${err}`);
-        if (!skipFailure) {
-            throw err;
+        if (!result) {
+            return undefined;
         }
-        const cleanBadFile = execAsync(`rm -rf ${cachePath}`);
-        await streamOutputUntilResolved(cleanBadFile);
+
+        const { key, cacheFile } = result;
+
+        // Restore files from archive
+        const cachePath = join(cacheDir, cacheFile.path);
+        const cmd = `tar -I zstdmt -xf "${cachePath}" -C "${baseDir}"`;
+
+        core.info(
+            [
+                `Restoring cache: ${cacheFile.name}`,
+                `Created: ${cacheFile.stats?.mtime}`,
+                `Size: ${prettyBytes(cacheFile.stats?.size || 0)}`
+            ].join("\n")
+        );
+
+        core.info(`Extracting cache to project root...`);
+
+        const createCacheDirPromise = execAsync(cmd);
+
+        try {
+            await streamOutputUntilResolved(createCacheDirPromise);
+
+            core.info(`Cache restored successfully`);
+            return key;
+        } catch (err) {
+            core.warning(`Failed to extract cache ${cacheFile.name}: ${err}`);
+            core.warning(
+                `Corrupt cache detected. Deleting ${cachePath} and retrying with next available cache...`
+            );
+
+            // Delete the corrupt cache file
+            try {
+                const cleanBadFile = execAsync(`rm -rf "${cachePath}"`);
+                await streamOutputUntilResolved(cleanBadFile);
+                core.info(`Deleted corrupt cache file: ${cacheFile.name}`);
+            } catch (cleanupErr) {
+                core.warning(
+                    `Failed to delete corrupt cache file: ${cleanupErr}`
+                );
+            }
+
+            // Remove this file from our list and try the next one
+            cacheFiles = cacheFiles.filter(f => f.path !== cacheFile.path);
+
+            if (cacheFiles.length === 0) {
+                core.warning(`No more cache files available to restore from`);
+                if (!skipFailure) {
+                    throw new Error(
+                        `All available cache files were corrupt or failed to extract`
+                    );
+                }
+                return undefined;
+            }
+
+            core.info(
+                `Retrying with next cache (${cacheFiles.length} remaining)...`
+            );
+        }
     }
 
-    return key;
+    return undefined;
 }
 
 /**
